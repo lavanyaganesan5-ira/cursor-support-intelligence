@@ -9,6 +9,8 @@ import streamlit as st
 
 
 FORUM_URL = "https://forum.cursor.com/latest.json"
+CATEGORIES_URL = "https://forum.cursor.com/site.json"
+REQUEST_HEADERS = {"User-Agent": "Cursor-Support-Intelligence-Demo/1.0"}
 
 NEGATIVE_KEYWORDS = {
     "bug",
@@ -42,17 +44,35 @@ def derive_sentiment(title: str) -> str:
 
 
 @st.cache_data(ttl=300)
+def fetch_forum_categories() -> dict[int, str]:
+    response = requests.get(
+        CATEGORIES_URL,
+        timeout=12,
+        headers=REQUEST_HEADERS,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    category_payload = payload.get("categories", [])
+    return {category["id"]: category["name"] for category in category_payload}
+
+
+@st.cache_data(ttl=300)
 def fetch_latest_topics() -> pd.DataFrame:
     response = requests.get(
         FORUM_URL,
         timeout=12,
-        headers={"User-Agent": "Cursor-Support-Intelligence-Demo/1.0"},
+        headers=REQUEST_HEADERS,
     )
     response.raise_for_status()
     payload = response.json()
 
     category_payload = payload.get("category_list", {}).get("categories") or payload.get("categories", [])
     categories = {category["id"]: category["name"] for category in category_payload}
+    if not categories:
+        try:
+            categories = fetch_forum_categories()
+        except requests.RequestException:
+            categories = {}
     topics = payload.get("topic_list", {}).get("topics", [])
 
     rows = []
@@ -64,11 +84,15 @@ def fetch_latest_topics() -> pd.DataFrame:
         rows.append(
             {
                 "Title": topic.get("title", "Untitled topic"),
-                "Category": categories.get(topic.get("category_id"), "Uncategorized"),
+                "Category": categories.get(
+                    topic.get("category_id"),
+                    f"Category {topic.get('category_id', 'Unknown')}",
+                ),
                 "Reply Count": int(reply_count),
                 "Views": views,
                 "Sentiment": derive_sentiment(topic.get("title", "")),
                 "Created": topic.get("created_at"),
+                "Latest Activity": topic.get("last_posted_at") or topic.get("bumped_at") or topic.get("created_at"),
                 "Activity Score": views + int(reply_count) * 25,
             }
         )
@@ -76,6 +100,7 @@ def fetch_latest_topics() -> pd.DataFrame:
     frame = pd.DataFrame(rows)
     if not frame.empty:
         frame["Created"] = pd.to_datetime(frame["Created"], errors="coerce", utc=True)
+        frame["Latest Activity"] = pd.to_datetime(frame["Latest Activity"], errors="coerce", utc=True)
     return frame
 
 
@@ -120,7 +145,7 @@ else:
 
     st.subheader("Trending Issues This Week")
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=7)
-    weekly_topics = topics_df[topics_df["Created"].ge(cutoff)]
+    weekly_topics = topics_df[topics_df["Latest Activity"].ge(cutoff)]
     trending_source = weekly_topics if not weekly_topics.empty else topics_df
     trending = trending_source.sort_values("Activity Score", ascending=False).head(5)
 
